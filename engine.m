@@ -259,9 +259,48 @@ if isfield(s, 'draw_crosshairs') % draw white crosshairs on fixation point inste
 else
     draw_crosshairs = false; 
     crosshair_sz = []; 
-    crosshair_lw = []; 
+    crosshair_lw = [];
 end
-    
+
+% optional fixation image(s), drawn at the fixation point instead of the dot/crosshairs.
+% fix_img_file: one image for every trial. fix_img_folder: one image per trial from the folder.
+% fix_img_draw_dot: also draw the normal marker (dot, or crosshairs) ON TOP of the image.
+if isfield(s, 'fix_img_file'); fix_img_file = s.fix_img_file; else; fix_img_file = ''; end
+if isfield(s, 'fix_img_folder'); fix_img_folder = s.fix_img_folder; else; fix_img_folder = ''; end
+if ~isempty(fix_img_file) && ~isempty(fix_img_folder)
+    error('Set fix_img_file OR fix_img_folder in the params file, not both.');
+end
+if ~isempty(fix_img_file)
+    fix_img_fnames = {fix_img_file};
+elseif ~isempty(fix_img_folder)
+    fix_img_fnames = ret_image_fnames(fix_img_folder);
+    if isempty(fix_img_fnames)
+        error('fix_img_folder %s contains no images (.png/.jpg/.tif)', fix_img_folder);
+    end
+else
+    fix_img_fnames = {};
+end
+fix_img_mode = ~isempty(fix_img_fnames);
+if isfield(s, 'fix_img_order'); fix_img_order = s.fix_img_order; else; fix_img_order = 'random'; end
+if ~any(strcmp(fix_img_order, {'random', 'sequential'}))
+    error('fix_img_order must be ''random'' or ''sequential'', got ''%s''', fix_img_order);
+end
+if isfield(s, 'fix_img_sz'); fix_img_sz = s.fix_img_sz; else; fix_img_sz = 100; end % px width
+if isfield(s, 'fix_img_draw_dot'); fix_img_draw_dot = s.fix_img_draw_dot; else; fix_img_draw_dot = false; end
+fix_img_tex = [];
+fix_img_tex_ctrl = [];
+fix_img_rects = [];
+fix_img_idx_curr = 0; % 0 = no image on the current trial
+if fix_img_mode
+    [fix_imgs, ~, ~, fix_img_ar] = load_images(fix_img_fnames);
+    n_fix_imgs = numel(fix_imgs);
+    fix_img_rects = [zeros(n_fix_imgs, 2), fix_img_sz*ones(n_fix_imgs, 1), round(fix_img_sz ./ fix_img_ar(:))];
+    fprintf('Fixation image mode: %d image(s), order %s, width %d px, dot on top %d\n', ...
+        n_fix_imgs, fix_img_order, fix_img_sz, fix_img_draw_dot);
+else
+    n_fix_imgs = 0;
+end
+
 ffmpegPath = 'ffmpeg'; % for linux systems, future: add this into the setup to allow for windows use, e.g. 'C:\ffmpeg\bin\ffmpeg.exe' 
 
 %% SETUP: fixation mode/rsvp 
@@ -738,6 +777,20 @@ if wake_up_trials
         end
     end
 end
+
+%% LOAD: fixation image textures
+if fix_img_mode
+    fix_img_tex = zeros(1, n_fix_imgs);
+    fix_img_tex_ctrl = zeros(1, n_fix_imgs);
+    for i = 1:n_fix_imgs
+        fix_img_tex(i) = Screen('MakeTexture', win, fix_imgs{i});
+        Screen('PreloadTextures', win, fix_img_tex(i));
+        if ctrl_screen
+            fix_img_tex_ctrl(i) = Screen('MakeTexture', win_ctrl, fix_imgs{i});
+            Screen('PreloadTextures', win_ctrl, fix_img_tex_ctrl(i));
+        end
+    end
+end
 %% SETUP: Reward and Punish sound handles using PsychPortAudio
 audio_handle = [];
 
@@ -1204,6 +1257,26 @@ if strcmp(stim_mode,'spinning') || strcmp(stim_mode,'smooth pursuit')
     n_trs_tot = trs_per_location;
 end
 
+% fixation image sequence: index into fix_img_fnames per trial (0 = no image, e.g. wake-up trials)
+fix_seq = zeros(1, n_trs_tot);
+if fix_img_mode
+    if numel(tr_seq) >= n_trs_tot
+        fix_trs = find(tr_seq(1:n_trs_tot) ~= 0); % skip wake-up trials
+    else
+        fix_trs = 1:n_trs_tot;
+    end
+    n_fix_trs = numel(fix_trs);
+    if strcmp(fix_img_order, 'random') % balanced: every image once per block, shuffled
+        fix_seq_tmp = [];
+        for q = 1:ceil(n_fix_trs/n_fix_imgs)
+            fix_seq_tmp = [fix_seq_tmp randperm(n_fix_imgs)];
+        end
+    else
+        fix_seq_tmp = repmat(1:n_fix_imgs, 1, ceil(n_fix_trs/n_fix_imgs));
+    end
+    fix_seq(fix_trs) = fix_seq_tmp(1:n_fix_trs);
+end
+
 % desired trial clip sequence
 if stimulus_pre_dot
     clip_sequence = {'fixation pt','stimulus'};
@@ -1415,6 +1488,7 @@ for i = 1:n_trs_tot
     frame_st_t = [];
     frame_clip_num = [];
     t_dur = [];
+    fix_img_idx_curr = fix_seq(i);
     
     if seqidx ~= 0
         xcurr = all_pts(seqidx,1);
@@ -1522,12 +1596,7 @@ for i = 1:n_trs_tot
             checkLick();
             
             if seqidx ~= 0
-                if draw_crosshairs
-                    drawCrosshairs(all_pts(seqidx,:));
-                else
-                    if ctrl_screen; Screen('DrawDots', win_ctrl, all_pts(seqidx,:)*shrink_factor, stim_pre_dot_sz*shrink_factor, whitecol, [], 1); end
-                    Screen('DrawDots', win, all_pts(seqidx,:), stim_pre_dot_sz, whitecol, [], 1);
-                end
+                drawFixPt(all_pts(seqidx,:));
             else
                 if draw_crosshairs
                     drawCrosshairs([xcurr, ycurr]); 
@@ -1995,12 +2064,7 @@ for i = 1:n_trs_tot
                 
                 if stimulus_pre_dot && ~stimulus_pre_dot_disappear
                     if ~m2s_mode || (m2s_mode && rsvp_ctr == 1)
-                        if draw_crosshairs 
-                            drawCrosshairs(all_pts(seqidx,:));  
-                        else
-                            if ctrl_screen; Screen('DrawDots', win_ctrl, all_pts(seqidx,:)*shrink_factor, stim_pre_dot_sz*shrink_factor, whitecol, [], 1); end
-                            Screen('DrawDots', win, all_pts(seqidx,:), stim_pre_dot_sz, whitecol, [], 1);
-                        end
+                        drawFixPt(all_pts(seqidx,:));
                     elseif m2s_mode && rsvp_ctr > 1
                         
                         if iscell(test_pts)
@@ -2046,12 +2110,7 @@ for i = 1:n_trs_tot
                 end
                 
                 if stimulus_pre_dot && ~stimulus_pre_dot_disappear && ~m2s_mode
-                    if draw_crosshairs
-                        drawCrosshairs(all_pts(seqidx,:));
-                    else
-                        if ctrl_screen; Screen('DrawDots', win_ctrl, all_pts(seqidx,:)*shrink_factor, stim_pre_dot_sz*shrink_factor, whitecol, [], 1); end
-                        Screen('DrawDots', win, all_pts(seqidx,:), stim_pre_dot_sz, whitecol, [], 1);
-                    end
+                    drawFixPt(all_pts(seqidx,:));
                 end
                 
                 if ctrl_screen; Screen('DrawDots', win_ctrl, [eyeposx_cur, eyeposy_cur]*shrink_factor,...
@@ -2547,6 +2606,7 @@ if n_rsvp>1
 end
 calib.time_to_bounding_box = time_to_bb;
 calib.sequence = tr_seq;
+calib.fix_img_seq = fix_seq; % index into calib_settings.fix_img_fnames per trial, 0 = none
 calib.clip_sequence_start_t = calib_t_clip;
 calib.frame_st_t = calib_frame_st_t;
 calib.frame_clip_num = calib_frame_clip_num;
@@ -2619,7 +2679,11 @@ else
 end
 calib_settings.draw_crosshairs = draw_crosshairs; 
 calib_settings.crosshair_sz = crosshair_sz; 
-calib_settings.crosshair_lw = crosshair_lw; 
+calib_settings.crosshair_lw = crosshair_lw;
+calib_settings.fix_img_fnames = fix_img_fnames;
+calib_settings.fix_img_order = fix_img_order;
+calib_settings.fix_img_sz = fix_img_sz;
+calib_settings.fix_img_draw_dot = fix_img_draw_dot;
 
 calib_settings.stimulus_pre_dot_disappear = stimulus_pre_dot_disappear;
 
@@ -2991,6 +3055,28 @@ logData_bysession(log_dir,fullfile(save_data_dir, savefname));
         if ctrl_screen
             Screen('DrawLine', win_ctrl, whitecol, pt(1)*shrink_factor, fromV*shrink_factor, pt(1)*shrink_factor, toV*shrink_factor, crosshair_lw);
             Screen('DrawLine', win_ctrl, whitecol, fromH*shrink_factor, pt(2)*shrink_factor, toH*shrink_factor, pt(2)*shrink_factor, crosshair_lw);
+        end
+    end
+
+    function drawFixPt(pt)
+        % draw the trial's fixation point at pt = [x y]:
+        % the fixation image if this trial has one, then the marker on top if requested;
+        % otherwise the marker alone (crosshairs or dot, unchanged behaviour)
+        if fix_img_idx_curr > 0
+            fix_r = CenterRectOnPoint(fix_img_rects(fix_img_idx_curr,:), pt(1), pt(2));
+            Screen('DrawTexture', win, fix_img_tex(fix_img_idx_curr), [], fix_r);
+            if ctrl_screen
+                Screen('DrawTexture', win_ctrl, fix_img_tex_ctrl(fix_img_idx_curr), [], fix_r*shrink_factor);
+            end
+            if ~fix_img_draw_dot
+                return
+            end
+        end
+        if draw_crosshairs
+            drawCrosshairs(pt);
+        else
+            if ctrl_screen; Screen('DrawDots', win_ctrl, pt*shrink_factor, stim_pre_dot_sz*shrink_factor, whitecol, [], 1); end
+            Screen('DrawDots', win, pt, stim_pre_dot_sz, whitecol, [], 1);
         end
     end
             

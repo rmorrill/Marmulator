@@ -80,6 +80,13 @@ stimulus_pre_dot_disappear = true;
 stimulus_pre_time = 500; %ms, does not apply if require_fix_tr_init
 stim_pre_dot_sz = 8;
 
+% fixation image (optional): drawn at the fixation point instead of the dot
+fix_img_file = '';          % one image for every trial, e.g. '/path/front.png' ('' = off)
+fix_img_folder = '';        % OR a folder of images, one chosen per trial (set file OR folder, not both)
+fix_img_order = 'random';   % folder mode: 'random' (each image once per block, shuffled) | 'sequential'
+fix_img_sz = 100;           % image width in px; height follows the image's aspect ratio
+fix_img_draw_dot = false;   % true: draw the fixation dot (or crosshairs) on top of the image
+
 bounding_rect_size_stim_pre_dot_x = 50; 
 bounding_rect_size_stim_pre_dot_y = 50; 
 
