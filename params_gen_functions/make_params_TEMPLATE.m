@@ -60,6 +60,7 @@ pulse_size = false; % true or false
 % movies 
 movie_folder = 'C:\Users\Hector\Documents\Nature videos\for_calib_stim'; 
 movie_rate = 1; % speed of movie playback 
+trial_list_file = ''; % optional (movie mode): JSON trial list - movie, fixation image and background per condition; see load_trial_list.m
 
 % moving dot parameters
 scale_fact_move = 10; % how quickly should dot move?

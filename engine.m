@@ -175,6 +175,22 @@ else
     loop_movie = 1; % must be numeric 
 end
 
+% trial list (optional, movie mode): conditions defined in a JSON file, see load_trial_list.m
+if isfield(s, 'trial_list_file') && ~isempty(s.trial_list_file)
+    use_trial_list = true;
+    if ~strcmp(stim_mode, 'movie'); error('trial_list_file requires stim_mode = ''movie'''); end
+    if ~isempty(n_rsvp) && ~isnan(n_rsvp) && n_rsvp > 1; error('trial_list_file requires n_rsvp = 1'); end
+    if isfield(s, 'fixation_exp_mode') && s.fixation_exp_mode; error('trial_list_file requires fixation_exp_mode = false'); end
+    if ~any(strcmp(image_order, {'random', 'sequential'})); error('trial_list_file requires image_order ''random'' or ''sequential'''); end
+    TL = load_trial_list(s.trial_list_file);
+    loop_movie = 0;                 % each movie plays once ('trial' mode: its last frame ends the trial;
+                                    % 'foraging' mode: the last frame is held until foraging ends the trial)
+    reset_movie_time_index = false; % movies are rewound at the end of each trial instead
+else
+    use_trial_list = false;
+    TL = [];
+end
+
 scale_fact_move = s.scale_fact_move;
 scale_fact_size = s.scale_fact_size;
 mvdot_sz = s.mvdot_sz;
@@ -281,6 +297,13 @@ else
     fix_img_fnames = {};
 end
 fix_img_mode = ~isempty(fix_img_fnames);
+if use_trial_list % fixation images come from the trial list; fix_img_draw_dot still applies
+    if fix_img_mode
+        warning('trial_list_file is set: fix_img_file / fix_img_folder are ignored');
+    end
+    fix_img_fnames = TL.fix_files;
+    fix_img_mode = true;
+end
 if isfield(s, 'fix_img_order'); fix_img_order = s.fix_img_order; else; fix_img_order = 'random'; end
 if ~any(strcmp(fix_img_order, {'random', 'sequential'}))
     error('fix_img_order must be ''random'' or ''sequential'', got ''%s''', fix_img_order);
@@ -291,13 +314,17 @@ fix_img_tex = [];
 fix_img_tex_ctrl = [];
 fix_img_rects = [];
 fix_img_idx_curr = 0; % 0 = no image on the current trial
-if fix_img_mode
+if ~isempty(fix_img_fnames)
     [fix_imgs, ~, ~, fix_img_ar] = load_images(fix_img_fnames);
     n_fix_imgs = numel(fix_imgs);
     fix_img_rects = [zeros(n_fix_imgs, 2), fix_img_sz*ones(n_fix_imgs, 1), round(fix_img_sz ./ fix_img_ar(:))];
+    if use_trial_list % drawn in the movie's rect, so the image lines up with the movie
+        fix_img_rects = repmat([0 0 stim_rect_size_x stim_rect_size_y], n_fix_imgs, 1);
+    end
     fprintf('Fixation image mode: %d image(s), order %s, width %d px, dot on top %d\n', ...
         n_fix_imgs, fix_img_order, fix_img_sz, fix_img_draw_dot);
 else
+    fix_imgs = {};
     n_fix_imgs = 0;
 end
 
@@ -791,6 +818,17 @@ if fix_img_mode
         end
     end
 end
+
+%% LOAD: trial-list background textures (stim window only; the ctrl preview is composited on the stim GPU)
+tl_bg_tex = [];
+if use_trial_list && ~isempty(TL.bg_files)
+    tl_bg_imgs = load_images(TL.bg_files);
+    tl_bg_tex = zeros(1, numel(tl_bg_imgs));
+    for i = 1:numel(tl_bg_imgs)
+        tl_bg_tex(i) = Screen('MakeTexture', win, tl_bg_imgs{i});
+        Screen('PreloadTextures', win, tl_bg_tex(i));
+    end
+end
 %% SETUP: Reward and Punish sound handles using PsychPortAudio
 audio_handle = [];
 
@@ -846,11 +884,33 @@ if strcmp(stim_mode, 'movie')
     PsychImaging('PrepareConfiguration');
     movieExts = {'.mp4', '.mov', '.avi', '.mkv', '.mpg', '.mpeg', '.m4v'};
 
-    files_all = dir(movie_folder);
-    fnames_all =  {files_all(~[files_all.isdir]).name};
-    movienames = {}; 
-    if movie_play_sound 
-        audionames = {}; 
+    if use_trial_list % movie list comes from the trial list (full paths)
+        fnames_all = {};
+        movienames = TL.movie_files;
+        audionames = [];
+        if movie_play_sound % split audio sits next to each movie as <name>_audio.wav (full paths here)
+            audionames = cell(1, numel(movienames));
+            for m = 1:numel(movienames)
+                [mov_dir, mov_base] = fileparts(movienames{m});
+                audionames{m} = fullfile(mov_dir, [mov_base '_audio.wav']);
+                if ~exist(audionames{m}, 'file')
+                    fprintf('movies with sound mode: split audio for %s not found, will generate now using ffmpeg...', movienames{m});
+                    cmdAudio = sprintf('"%s" -y -i "%s" -vn -acodec pcm_s16le "%s"', ffmpegPath, movienames{m}, audionames{m});
+                    [statusAudio, outAudio] = system(cmdAudio);
+                    if statusAudio ~= 0
+                        error('ffmpeg could not extract audio from %s (does it have a sound track?, %s', movienames{m}, outAudio);
+                    end
+                    filter_norm_audio_fcn(audionames{m});
+                end
+            end
+        end
+    else
+        files_all = dir(movie_folder);
+        fnames_all =  {files_all(~[files_all.isdir]).name};
+        movienames = {}; 
+        if movie_play_sound 
+            audionames = {}; 
+        end
     end
 
     for m = 1:numel(fnames_all)
@@ -894,15 +954,24 @@ if strcmp(stim_mode, 'movie')
     movie_durations = zeros(1,n_stim); 
     movie_fr_cnt = zeros(1,n_stim); 
     movie_audio_handle_idx = zeros(1,numel(movienames)); 
+    tl_ff_fix_idx = zeros(1,n_stim); % trial list: fixation-texture index of each movie's first frame
     for m = 1:n_stim
         %[moviePtr{m}, movieduration, fps, imgw, imgh, ~, ~, hdrStaticMetaData] = Screen('OpenMovie', win, fullfile(movie_folder, movienames{1}), [], 1, 64, 4); %RJM
-        curr_movie_full = fullfile(movie_folder, movienames{m}); 
+        if use_trial_list
+            curr_movie_full = movienames{m};
+        else
+            curr_movie_full = fullfile(movie_folder, movienames{m}); 
+        end
         %moviePtr(m) = Screen('OpenMovie', win, curr_movie_full, [], 1, 64,
         %4); %RJM added 64 flag for looped playback - is it necessary? 
         [moviePtr(m), movie_durations(m), ~, ~, ~, movie_fr_cnt(m)] = Screen('OpenMovie', win, curr_movie_full, [], 1, specialFlags, 4); %RJM
         if movie_play_sound
             % set up sound handle for each 
-            curr_audio_full = fullfile(movie_folder, audionames{m}); 
+            if use_trial_list
+                curr_audio_full = audionames{m};
+            else
+                curr_audio_full = fullfile(movie_folder, audionames{m}); 
+            end
             [aud_mov_y, aud_mov_fs] = psychwavread(curr_audio_full);
             if aud_mov_fs ~= PPA_fs % check for sample rate compatibility 
                 warning('movie audio sample rate mismatch: Fs of %s is %d but PsychPortAudio device is set to %d\n', curr_audio_full, aud_mov_fs, PPA_fs); 
@@ -917,7 +986,36 @@ if strcmp(stim_mode, 'movie')
         %Screen( OpenMovie , windowPtr, moviefile [, async=0] [, preloadSecs=1] [, specialFlags1=0][, pixelFormat=4][, maxNumberThreads=-1][, movieOptions]);
         %Screen('PlayMovie', moviePtr, movie_rate, 1+8);
         %Screen('PlayMovie', moviePtr(m), movie_rate, 1+4);
-        Screen('PlayMovie', moviePtr(m), movie_rate, loop_movie);
+        if use_trial_list
+            % trial list: the movie stays paused at frame 0 until fixation starts it.
+            % For "first_frame" conditions, decode frame 0 once now and keep it as the
+            % fixation image (exactly what the player will show first).
+            if any(TL.cond_fix(TL.cond_movie == m) == -1)
+                Screen('PlayMovie', moviePtr(m), 1, 0);
+                ff_tex = Screen('GetMovieImage', win, moviePtr(m), 1); % blocking: wait for frame 0
+                Screen('PlayMovie', moviePtr(m), 0);
+                Screen('SetMovieTimeIndex', moviePtr(m), 0);
+                if ff_tex <= 0
+                    error('could not decode the first frame of %s', curr_movie_full);
+                end
+                ff_img = Screen('GetImage', ff_tex, [], [], 0, 4);
+                if size(ff_img, 3) == 4 && all(ff_img(:,:,4) == 255, 'all') && ...
+                        any(~cellfun(@isempty, TL.cond_bg_pool(TL.cond_movie == m)))
+                    warning('%s has no transparent pixels: its background will be hidden behind it', curr_movie_full);
+                end
+                fix_img_tex(end+1) = ff_tex;
+                if ctrl_screen
+                    fix_img_tex_ctrl(end+1) = Screen('MakeTexture', win_ctrl, ff_img);
+                else
+                    fix_img_tex_ctrl(end+1) = 0;
+                end
+                fix_img_rects(end+1, :) = [0 0 stim_rect_size_x stim_rect_size_y];
+                fix_img_fnames{end+1} = ['first_frame: ' curr_movie_full];
+                tl_ff_fix_idx(m) = numel(fix_img_tex);
+            end
+        else
+            Screen('PlayMovie', moviePtr(m), movie_rate, loop_movie);
+        end
         WaitSecs(0.1);
 
     end
@@ -928,6 +1026,9 @@ if strcmp(stim_mode, 'movie')
     if ctrl_screen
         ctrl_mov_rect = round([0 0 stim_rect_size_x stim_rect_size_y]*shrink_factor);
         ctrl_mov_offwin = Screen('OpenOffscreenWindow', win, 0, ctrl_mov_rect);
+        if use_trial_list % transparent movies are composited over their background in the preview
+            Screen('BlendFunction', ctrl_mov_offwin, 'GL_SRC_ALPHA', 'GL_ONE_MINUS_SRC_ALPHA');
+        end
         Screen('GetImage', ctrl_mov_offwin, [], [], 0, 3); % warm-up: first readback is slow
     end
 end
@@ -1161,6 +1262,10 @@ if strcmp(stim_mode, 'images') | strcmp(stim_mode, 'movie')
     if ~constant_bg_mode && ~strcmp(stim_mode, 'movie')
         img_seq = reshape(img_seq, [n_rsvp, n_trs_requested]);
     end
+    if use_trial_list % sequence over conditions; img_seq holds each trial's movie index
+        [cond_seq, tl_bg_seq_req] = trial_list_sequence(TL, n_trs_requested, image_order);
+        img_seq = TL.cond_movie(cond_seq);
+    end
     n_trs_curr = size(img_seq, 2);
     
 elseif m2s_mode
@@ -1259,7 +1364,7 @@ end
 
 % fixation image sequence: index into fix_img_fnames per trial (0 = no image, e.g. wake-up trials)
 fix_seq = zeros(1, n_trs_tot);
-if fix_img_mode
+if fix_img_mode && ~use_trial_list
     if numel(tr_seq) >= n_trs_tot
         fix_trs = find(tr_seq(1:n_trs_tot) ~= 0); % skip wake-up trials
     else
@@ -1275,6 +1380,22 @@ if fix_img_mode
         fix_seq_tmp = repmat(1:n_fix_imgs, 1, ceil(n_fix_trs/n_fix_imgs));
     end
     fix_seq(fix_trs) = fix_seq_tmp(1:n_fix_trs);
+end
+
+% trial list: spread the condition / background sequences over all trials (0 on wake-up
+% trials) and look up each trial's fixation image
+cond_seq_full = zeros(1, n_trs_tot);
+tl_bg_seq = zeros(1, n_trs_tot);
+movie_onset_t = nan(1, n_trs_tot);
+if use_trial_list
+    tl_trs = find(img_seq(1, 1:n_trs_tot) ~= 0);
+    cond_seq_full(tl_trs) = cond_seq;
+    tl_bg_seq(tl_trs) = tl_bg_seq_req;
+    tl_cond_fix_idx = TL.cond_fix;
+    for tlc = find(TL.cond_fix == -1)
+        tl_cond_fix_idx(tlc) = tl_ff_fix_idx(TL.cond_movie(tlc));
+    end
+    fix_seq(tl_trs) = tl_cond_fix_idx(cond_seq);
 end
 
 % desired trial clip sequence
@@ -1489,6 +1610,10 @@ for i = 1:n_trs_tot
     frame_clip_num = [];
     t_dur = [];
     fix_img_idx_curr = fix_seq(i);
+    tl_bg_curr = tl_bg_seq(i);   % trial list: background index, 0 = none
+    tl_mov_frames = 0;           % trial list: movie frames decoded so far this trial
+    tl_mov_ended = false;        % trial list: GetMovieImage reported the end of the movie
+    tl_movie_shown = false;      % trial list: a movie frame has been drawn this trial
     
     if seqidx ~= 0
         xcurr = all_pts(seqidx,1);
@@ -1748,6 +1873,9 @@ for i = 1:n_trs_tot
         end
         %WaitSecs(0.1);
     end
+    if use_trial_list && seqidx ~= 0 && ~end_stim
+        Screen('PlayMovie', moviePtr(img_idx), movie_rate, 0); % fixation held: start the movie from frame 0
+    end
     
     % ENTER STIMULUS
     while ~end_stim && ~exit_flag % loops for every frame
@@ -1929,7 +2057,7 @@ for i = 1:n_trs_tot
                             image_displayed{i} = movienames{img_idx}; 
                         end
 
-                        if movie_play_sound
+                        if movie_play_sound && ~use_trial_list
                             ppa_status = PsychPortAudio('GetStatus', ppa_handle);
                             if ~ppa_status.Active
                                 %PsychPortAudio('Volume', ppa_handle, 2)
@@ -1950,16 +2078,33 @@ for i = 1:n_trs_tot
                                 Screen('Close', movtex);
                             end
                             movtex = movtex_new;
+                            tl_mov_frames = tl_mov_frames + 1;
                             mti = Screen('GetMovieTimeIndex', moviePtr(img_idx));
                             %fprintf('MovieTimeIndex is %0.4f, frame %d\n', mti, stfridx);
                         elseif movtex <= 0
                             fprintf('DEBUG: no movie frame yet (GetMovieImage=%d), movie %d, frame %d, mti %0.4f\n', ...
                                 movtex_new, img_idx, stfridx, Screen('GetMovieTimeIndex', moviePtr(img_idx)));
                         end
+                        if movtex_new < 0
+                            tl_mov_ended = true; % end of movie (no looping)
+                        end
+                        if use_trial_list && movie_play_sound && movtex_new > 0 && ~tl_movie_shown
+                            PsychPortAudio('Start', ppa_handle, 1, vbl+ifi); % sound starts on the flip that first shows the movie
+                        end
                         if movtex > 0
+                            if use_trial_list && tl_bg_curr > 0
+                                Screen('DrawTexture', win, tl_bg_tex(tl_bg_curr), [], stim_rect);
+                            end
                             Screen('DrawTexture', win, movtex, [],  stim_rect);
+                            tl_movie_shown = true;
                             if ctrl_screen
                                 if movtex_new > 0 && (movtex_ctrl == 0 || mod(stfridx, ctrl_mov_every) == 0)
+                                    if use_trial_list
+                                        Screen('FillRect', ctrl_mov_offwin, bg_col_val);
+                                        if tl_bg_curr > 0
+                                            Screen('DrawTexture', ctrl_mov_offwin, tl_bg_tex(tl_bg_curr), [], ctrl_mov_rect);
+                                        end
+                                    end
                                     Screen('DrawTexture', ctrl_mov_offwin, movtex, [], ctrl_mov_rect);
                                     ctrl_img = Screen('GetImage', ctrl_mov_offwin, [], [], 0, 3);
                                     if movtex_ctrl > 0; Screen('Close', movtex_ctrl); end
@@ -1969,6 +2114,8 @@ for i = 1:n_trs_tot
                                     Screen('DrawTexture', win_ctrl, movtex_ctrl, [], stim_rect*shrink_factor);
                                 end
                             end
+                        elseif use_trial_list
+                            drawFixPt(all_pts(seqidx,:)); % hold the fixation image until the first movie frame is decoded
                         end
 
                         % movtex_new = Screen('GetMovieImage', win, moviePtr(img_idx), waitforimage);
@@ -2204,12 +2351,15 @@ for i = 1:n_trs_tot
             if stfridx == 1
                 calib_st_t(i) = vbl-t_start_sec;
             end
+            if use_trial_list && tl_movie_shown && isnan(movie_onset_t(i))
+                movie_onset_t(i) = vbl-t_start_sec; % flip time of the first movie frame
+            end
             
             if n_rsvp>1 && rsvpfridx == 1 
                 rsvp_start_t(rsvp_ctr, i) = vbl-t_start_sec; 
             end
             
-            if trig_flag && ~stim_trig_hi && ~inter_rsvp
+            if trig_flag && ~stim_trig_hi && ~inter_rsvp && (~use_trial_list || tl_movie_shown || seqidx == 0)
                 disp('stim trig on');
                 IOPort('Write', trig_hand, stim_trig_cmd.on, 1);
                 stim_trig_hi = 1;
@@ -2250,14 +2400,16 @@ for i = 1:n_trs_tot
         if trial_init_timed_out(i)
             end_stim = 1;
         elseif strcmp(trial_mode, 'trial') || seqidx == 0
-            if ~fix_exp_mode && seqidx ~= 0 && stfridx >= stim_frames % finished successfully
+            if ~fix_exp_mode && seqidx ~= 0 && stfridx >= stim_frames && ~use_trial_list % finished successfully (trial list: the movie sets the length)
                 end_stim = 1;
             elseif fix_exp_mode && seqidx ~= 0 && stfridx >= stim_frames && rsvp_ctr > n_rsvp % finished successfully
                 end_stim = 1;
             elseif seqidx == 0 && stfridx >= wake_up_stim_frames
                 end_stim = 1;
             %elseif strcmp(stim_mode, 'movie') && ~loop_movie && Screen('GetMovieTimeIndex', moviePtr(img_idx))>= movie_durations(img_idx)-0.001
-            elseif strcmp(stim_mode, 'movie') && ~loop_movie && stfridx >= movie_fr_cnt(img_idx)
+            elseif use_trial_list && seqidx ~= 0 && (tl_mov_ended || (movie_fr_cnt(img_idx) > 0 && tl_mov_frames >= movie_fr_cnt(img_idx)))
+                end_stim = 1; % trial list: the trial ends once the movie's last frame has been shown
+            elseif strcmp(stim_mode, 'movie') && ~loop_movie && stfridx >= movie_fr_cnt(img_idx) && ~use_trial_list
                 end_stim = 1; 
                 %sca
                 %keyboard
@@ -2551,6 +2703,10 @@ for i = 1:n_trs_tot
         Screen('Close', movtex_ctrl);
         movtex_ctrl = 0;
     end
+    if use_trial_list && seqidx ~= 0
+        Screen('PlayMovie', moviePtr(img_seq(i)), 0);         % pause
+        Screen('SetMovieTimeIndex', moviePtr(img_seq(i)), 0); % rewind for its next trial
+    end
 end
 
 Screen('FillRect', win, bg_col_val);
@@ -2607,6 +2763,9 @@ end
 calib.time_to_bounding_box = time_to_bb;
 calib.sequence = tr_seq;
 calib.fix_img_seq = fix_seq; % index into calib_settings.fix_img_fnames per trial, 0 = none
+calib.cond_seq = cond_seq_full;      % trial list: condition per trial (index into calib_settings.trial_list.cond_id), 0 = none
+calib.tl_bg_seq = tl_bg_seq;         % trial list: background per trial (index into calib_settings.trial_list.bg_files), 0 = none
+calib.movie_onset_t = movie_onset_t; % trial list: flip time of the first movie frame, s from session start
 calib.clip_sequence_start_t = calib_t_clip;
 calib.frame_st_t = calib_frame_st_t;
 calib.frame_clip_num = calib_frame_clip_num;
@@ -2684,6 +2843,8 @@ calib_settings.fix_img_fnames = fix_img_fnames;
 calib_settings.fix_img_order = fix_img_order;
 calib_settings.fix_img_sz = fix_img_sz;
 calib_settings.fix_img_draw_dot = fix_img_draw_dot;
+calib_settings.use_trial_list = use_trial_list;
+calib_settings.trial_list = TL; % includes the full JSON text (json_text)
 
 calib_settings.stimulus_pre_dot_disappear = stimulus_pre_dot_disappear;
 
