@@ -2765,6 +2765,11 @@ calib.sequence = tr_seq;
 calib.fix_img_seq = fix_seq; % index into calib_settings.fix_img_fnames per trial, 0 = none
 calib.cond_seq = cond_seq_full;      % trial list: condition per trial (index into calib_settings.trial_list.cond_id), 0 = none
 calib.tl_bg_seq = tl_bg_seq;         % trial list: background per trial (index into calib_settings.trial_list.bg_files), 0 = none
+calib.tl_bg_shown = repmat({''}, 1, n_trs_tot); % trial list: background file shown per trial, '' = none or movie never started
+if use_trial_list
+    tl_shown = tl_bg_seq > 0 & ~isnan(movie_onset_t);
+    calib.tl_bg_shown(tl_shown) = TL.bg_files(tl_bg_seq(tl_shown));
+end
 calib.movie_onset_t = movie_onset_t; % trial list: flip time of the first movie frame, s from session start
 calib.clip_sequence_start_t = calib_t_clip;
 calib.frame_st_t = calib_frame_st_t;
