@@ -25,7 +25,7 @@ audio_device_keyword = ''; % e.g. 'Steinberg' or 'Rubix22'
 
 
 % SCREEN PARAMS 
-default_gaze_center_adjust = [0,0]; % in pixels from center, negative moves 
+default_gaze_center_adjust = [0,0]; % DEPRECATED: no longer read by engine.m; gaze adjust is now per subject (Marmulator GUI, logged in the subject log file)
 screenid_stim = 1; 
 screenid_ctrl = 0; 
 

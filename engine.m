@@ -4,7 +4,7 @@ function [eyetrack, calib, save_full] = engine(reward_pumphand, reward_arduino_p
     require_fix_tr_init, fixation_to_init, time_out_trial_init_s, ...
     reward_today_hand, reward_vol, punish_length_ms, rsvp_break_after_t, n_rsvp, ...
     trigger_arduino, lick_arduino, reward_type, setup_config, training_notes_str,...
-    img_seq, taskfilelist, eyetracker)
+    img_seq, taskfilelist, eyetracker, gaze_center_adjust)
 
 profile_memory = false; % flag for tracking memory usage
 
@@ -365,8 +365,9 @@ else
 end
 fprintf('punish_length_ms is %d ms\n', punish_length_ms); 
 
-gaze_center_adj_x = setup_config.default_gaze_center_adjust(1);
-gaze_center_adj_y = setup_config.default_gaze_center_adjust(2);
+% per-subject, from the Marmulator GUI (setup_config.default_gaze_center_adjust is deprecated)
+gaze_center_adj_x = gaze_center_adjust(1);
+gaze_center_adj_y = gaze_center_adjust(2);
 apply_gaze_center_adj = true;
 
 bonus_reward_min_wait = 1; % give bonus rewards at most every 1s

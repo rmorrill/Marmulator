@@ -22,7 +22,7 @@ function varargout = Marmulator(varargin)
 
 % Edit the above text to modify the response to help Marmulator
 
-% Last Modified by GUIDE v2.5 14-Dec-2026 19:44:53
+% Last Modified by GUIDE v2.5 14-Dec-2026 20:22:48
 
 % Begin initialization code - DO NOT EDIT
 gui_Singleton = 1;
@@ -111,8 +111,11 @@ if get(handles.mouse_eye_check, 'Value')
     set(handles.connect_eyetracker_push, 'Enable', 'off');
 end
 
-handles.subject = []; 
-handles.subject_file = []; 
+handles.subject = [];
+handles.subject_file = [];
+handles.gaze_adjust = [0 0]; % per-subject gaze centre adjustment [x y], pixels
+set(handles.default_gaze_adjust_x_edit, 'String', '0');
+set(handles.default_gaze_adjust_y_edit, 'String', '0');
 curr_date = datestr(now, 'yyyy-mm-dd');
 handles.curr_date = curr_date; 
 
@@ -309,6 +312,20 @@ else
     handles.subject = subj_tmp;
 end
 
+% per-subject gaze centre adjustment (pixels); logged with a timestamp only
+% when it differs from the subject's last logged value
+gaze_center_adjust = [str2double(get(handles.default_gaze_adjust_x_edit, 'String')), ...
+                      str2double(get(handles.default_gaze_adjust_y_edit, 'String'))];
+if any(~isfinite(gaze_center_adjust))
+    disp('Gaze adjust x and y must be numbers');
+    set(gcbo, 'Enable', 'on')
+    return
+end
+if ~isempty(handles.subject_file)
+    saveGazeAdjustIfChanged(handles.subject_file, gaze_center_adjust);
+end
+handles.gaze_adjust = gaze_center_adjust;
+
 if ~handles.trig_arduino_connected
     handles.trigger_arduino = [];
 end
@@ -387,7 +404,7 @@ try
         handles.reward_vol/1e3, punish_time_ms , break_after, n_rsvp, ...
         handles.trigger_arduino, handles.lick_arduino, handles.reward_selected,...
         handles.setup_config, training_notes_str, img_seq, taskfilelist, ...
-        handles.eyetracker_obj);
+        handles.eyetracker_obj, gaze_center_adjust);
 catch me
     disp(getReport(me, 'extended'))
     % close out the hi-rate eye capture so the last trial's buffer reaches
@@ -708,8 +725,31 @@ log_dir = handles.log_dir;
 if ~exist(log_dir)
     mkdir(log_dir); 
 end
-handles.subject_file = fullfile(log_dir, [handles.subject '.mat']); 
+
+% subject names match their log file case-insensitively; an exact match wins
+handles.subject_file = fullfile(log_dir, [handles.subject '.mat']);
+ambiguous_subject = false;
 if ~exist(handles.subject_file, 'file')
+    flist = dir(fullfile(log_dir, '*.mat'));
+    [~, log_names] = cellfun(@fileparts, {flist.name}, 'UniformOutput', false);
+    case_matches = log_names(strcmpi(log_names, handles.subject));
+    if numel(case_matches) == 1
+        % use the log file's spelling so session files are named consistently
+        handles.subject = case_matches{1};
+        handles.subject_file = fullfile(log_dir, [handles.subject '.mat']);
+        set(hObject, 'String', handles.subject);
+    elseif numel(case_matches) > 1
+        ambiguous_subject = true;
+    end
+end
+
+if ambiguous_subject
+    warndlg(sprintf('Several subject logs match "%s" (%s). Type the exact name.', ...
+        handles.subject, strjoin(case_matches, ', ')), 'Ambiguous subject');
+    handles.subject_file = [];
+    handles.reward_today = 0;
+    handles.gaze_adjust = [0 0];
+elseif ~exist(handles.subject_file, 'file')
     questans = questdlg(sprintf('No subject log exists for %s. Would you like to make one?', handles.subject),...
         'Create new file'); 
     if strcmp(questans, 'Yes')
@@ -720,9 +760,10 @@ if ~exist(handles.subject_file, 'file')
         save(handles.subject_file, 'subject_log_table');
         handles.reward_today = 0; 
     else
-        handles.subject_file = []; 
-        handles.reward_today = 0; 
+        handles.subject_file = [];
+        handles.reward_today = 0;
     end
+    handles.gaze_adjust = [0 0];
 else
     sf = load(handles.subject_file);
     handles.subject_log_table = sf.subject_log_table;
@@ -732,10 +773,13 @@ else
     else
         handles.reward_today  = 0;
     end
+    handles.gaze_adjust = getLastGazeAdjust(sf);
 end
 
-handles.curr_date = curr_date; 
-set(handles.reward_today_txt, 'String', sprintf('%0.3f mL', handles.reward_today)); 
+handles.curr_date = curr_date;
+set(handles.reward_today_txt, 'String', sprintf('%0.3f mL', handles.reward_today));
+set(handles.default_gaze_adjust_x_edit, 'String', sprintf('%g', handles.gaze_adjust(1)));
+set(handles.default_gaze_adjust_y_edit, 'String', sprintf('%g', handles.gaze_adjust(2)));
 
 guidata(hObject, handles); 
 
@@ -1230,12 +1274,38 @@ else
 end
 
 %subject_log_table
-save(subject_file, 'subject_log_table');
+save(subject_file, 'subject_log_table', '-append'); % keep gaze_adjust_log
 fprintf('Updated subject file %s\n', subject_file); 
 
 
 function reward_today = getRewardTodayFromTxt(reward_today_txt_hand)
 reward_today = str2double(char(regexp(get(reward_today_txt_hand, 'String'), '\d*\.\d*', 'match')));
+
+function gaze_adj = getLastGazeAdjust(sf)
+% last logged per-subject gaze centre adjustment [x y] (pixels); [0 0] if none
+if isfield(sf, 'gaze_adjust_log') && height(sf.gaze_adjust_log) > 0
+    gaze_adj = [sf.gaze_adjust_log.x(end), sf.gaze_adjust_log.y(end)];
+else
+    gaze_adj = [0 0];
+end
+
+function saveGazeAdjustIfChanged(subject_file, gaze_adj)
+% append a timestamped row to the subject's gaze_adjust_log only when [x y]
+% differs from the last logged value, or nothing is logged yet
+sf = load(subject_file);
+has_log = isfield(sf, 'gaze_adjust_log') && height(sf.gaze_adjust_log) > 0;
+if has_log && isequal(getLastGazeAdjust(sf), gaze_adj)
+    return
+end
+new_row = table({datestr(now, 'yyyy-mm-dd HH:MM:SS')}, gaze_adj(1), gaze_adj(2), ...
+    'VariableNames', {'timestamp', 'x', 'y'});
+if has_log
+    gaze_adjust_log = [sf.gaze_adjust_log; new_row];
+else
+    gaze_adjust_log = new_row;
+end
+save(subject_file, 'gaze_adjust_log', '-append');
+fprintf('Logged gaze adjust [%g, %g] to %s\n', gaze_adj(1), gaze_adj(2), subject_file);
     
 function cleanUpFun(hObject, eventdata, handles)
 
@@ -1669,3 +1739,57 @@ else
     handles.eyetracker_connected = 0;
 end
 guidata(hObject, handles);
+
+
+
+function default_gaze_adjust_x_edit_Callback(hObject, eventdata, handles)
+% hObject    handle to default_gaze_adjust_x_edit (see GCBO)
+% eventdata  reserved - to be defined in a future version of MATLAB
+% handles    structure with handles and user data (see GUIDATA)
+
+% must be a number of pixels; otherwise revert to the subject's current value.
+% Saved to the subject log only at session start.
+if ~isfinite(str2double(get(hObject, 'String')))
+    warndlg('Gaze adjust must be a number of pixels', 'Invalid gaze adjust');
+    set(hObject, 'String', sprintf('%g', handles.gaze_adjust(1)));
+end
+
+
+% --- Executes during object creation, after setting all properties.
+function default_gaze_adjust_x_edit_CreateFcn(hObject, eventdata, handles)
+% hObject    handle to default_gaze_adjust_x_edit (see GCBO)
+% eventdata  reserved - to be defined in a future version of MATLAB
+% handles    empty - handles not created until after all CreateFcns called
+
+% Hint: edit controls usually have a white background on Windows.
+%       See ISPC and COMPUTER.
+if ispc && isequal(get(hObject,'BackgroundColor'), get(0,'defaultUicontrolBackgroundColor'))
+    set(hObject,'BackgroundColor','white');
+end
+
+
+
+function default_gaze_adjust_y_edit_Callback(hObject, eventdata, handles)
+% hObject    handle to default_gaze_adjust_y_edit (see GCBO)
+% eventdata  reserved - to be defined in a future version of MATLAB
+% handles    structure with handles and user data (see GUIDATA)
+
+% must be a number of pixels; otherwise revert to the subject's current value.
+% Saved to the subject log only at session start.
+if ~isfinite(str2double(get(hObject, 'String')))
+    warndlg('Gaze adjust must be a number of pixels', 'Invalid gaze adjust');
+    set(hObject, 'String', sprintf('%g', handles.gaze_adjust(2)));
+end
+
+
+% --- Executes during object creation, after setting all properties.
+function default_gaze_adjust_y_edit_CreateFcn(hObject, eventdata, handles)
+% hObject    handle to default_gaze_adjust_y_edit (see GCBO)
+% eventdata  reserved - to be defined in a future version of MATLAB
+% handles    empty - handles not created until after all CreateFcns called
+
+% Hint: edit controls usually have a white background on Windows.
+%       See ISPC and COMPUTER.
+if ispc && isequal(get(hObject,'BackgroundColor'), get(0,'defaultUicontrolBackgroundColor'))
+    set(hObject,'BackgroundColor','white');
+end
