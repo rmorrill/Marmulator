@@ -22,7 +22,7 @@ function varargout = Marmulator(varargin)
 
 % Edit the above text to modify the response to help Marmulator
 
-% Last Modified by GUIDE v2.5 29-Mar-2024 18:50:01
+% Last Modified by GUIDE v2.5 14-Dec-2026 19:44:53
 
 % Begin initialization code - DO NOT EDIT
 gui_Singleton = 1;
@@ -103,7 +103,13 @@ handles.reward_pin = 4;
 handles.reward_today = 0; % start reward counter at 0 mL 
 handles.calibration_loaded = false; 
 handles.calib_file = []; 
-handles.eyetracker_obj = []; 
+handles.eyetracker_obj = [];
+
+% mouse-for-eye and the eyetracker are mutually exclusive: if the figure
+% opens with the mouse box ticked, the eyetracker cannot be started
+if get(handles.mouse_eye_check, 'Value')
+    set(handles.connect_eyetracker_push, 'Enable', 'off');
+end
 
 handles.subject = []; 
 handles.subject_file = []; 
@@ -948,7 +954,17 @@ function mouse_eye_check_Callback(hObject, eventdata, handles)
 % eventdata  reserved - to be defined in a future version of MATLAB
 % handles    structure with handles and user data (see GUIDATA)
 
-% Hint: get(hObject,'Value') returns toggle state of mouse_eye_check
+% mouse-for-eye and the eyetracker are mutually exclusive
+if get(hObject, 'Value')
+    if handles.eyetracker_connected
+        % should not happen (box is disabled while connected), but refuse
+        set(hObject, 'Value', 0);
+        return
+    end
+    set(handles.connect_eyetracker_push, 'Enable', 'off');
+else
+    set(handles.connect_eyetracker_push, 'Enable', 'on');
+end
 
 
 % --- Executes on button press in require_fix_check.
@@ -1610,6 +1626,11 @@ function connect_eyetracker_push_Callback(hObject, eventdata, handles)
 % handles    structure with handles and user data (see GUIDATA)
 
 if ~handles.eyetracker_connected
+    % mouse-for-eye and the eyetracker are mutually exclusive
+    if get(handles.mouse_eye_check, 'Value')
+        warndlg('Uncheck "Use mouse for eye" before connecting the eyetracker')
+        return
+    end
     % then connect
     ip_port_str = get(handles.eyetrack_ip_port_edit, 'String');
     ip_port_cell = strsplit(ip_port_str, ':'); 
@@ -1628,18 +1649,23 @@ if ~handles.eyetracker_connected
     catch
         fprintf('error connecting\n')
         fprintf('is the eyetracker running and accepting TCP/IP connections?\n')
+        % don't leave a half-built object behind
+        try handles.eyetracker_obj.delete(); catch, end
         return
     end
     fprintf('Connected!\n')
     set(handles.eyetrack_ip_port_edit, 'enable', 'off')
     set(gcbo, 'String', 'Stop eyetracking')
-    handles.eyetracker_connected = 1; 
+    set(handles.mouse_eye_check, 'Value', 0, 'Enable', 'off');
+    handles.eyetracker_connected = 1;
 else
-    handles.eyetracker_obj.delete(); 
+    handles.eyetracker_obj.delete();
+    % clear the deleted handle so engine sees "no eyetracker" ([]), not a
+    % dead object that passes its ~isempty() check
+    handles.eyetracker_obj = [];
     set(gcbo, 'String', 'Start eyetracking');
     set(handles.eyetrack_ip_port_edit, 'enable', 'on');
-    handles.eyetracker_connected = 0; 
+    set(handles.mouse_eye_check, 'Enable', 'on');
+    handles.eyetracker_connected = 0;
 end
 guidata(hObject, handles);
-
-
